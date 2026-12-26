@@ -2,10 +2,17 @@ import streamlit as st
 import pandas as pd
 import os
 import io
+import json
 import time
 from datetime import datetime, timedelta
 from docx import Document
 from fpdf import FPDF
+import smtplib
+import ssl
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from email.mime.application import MIMEApplication
+from email.utils import formatdate, make_msgid
 
 # Importazione gspread
 try:
@@ -193,38 +200,127 @@ if "custom_users" not in st.session_state:
         "operatore": ("bstvideo123", "operator")
     }
 
-# Configurazione PEC & Email
-if "pec_config" not in st.session_state:
-    st.session_state.pec_config = {
-        "pec_invio": "bstvideo@pec.it",
+# ==========================================
+# CONFIGURAZIONE PEC & EMAIL (SECRETS + LOCALE)
+# ==========================================
+LOCAL_PEC_CONFIG_FILE = ".pec_config.local.json"
+
+SMTP_PRESETS = {
+    "Aruba Mail (info@bstvideo.it)": {
+        "smtp_server": "smtps.aruba.it",
+        "smtp_port": 465,
+        "use_ssl": True,
+        "default_user": "info@bstvideo.it",
+        "note": "Consigliato su Streamlit Cloud (server esterno): usa la casella ordinaria Aruba info@bstvideo.it."
+    },
+    "Aruba PEC (@pec.it)": {
+        "smtp_server": "smtps.pec.aruba.it",
+        "smtp_port": 465,
+        "use_ssl": True,
+        "default_user": "bonechisimone75@pec.it",
+        "note": "PEC Aruba: perfetta in locale dall'Italia; da server esteri (Streamlit Cloud) Aruba potrebbe bloccare gli IP USA."
+    },
+    "Gmail (Password per le App)": {
+        "smtp_server": "smtp.gmail.com",
+        "smtp_port": 465,
+        "use_ssl": True,
+        "default_user": "",
+        "note": "Affidabile 100% da Streamlit Cloud. Usa una 'Password per le app' (16 caratteri) dal tuo account Google."
+    },
+    "Personalizzato": {
+        "smtp_server": "",
+        "smtp_port": 465,
+        "use_ssl": True,
+        "default_user": "",
+        "note": "Inserisci manualmente i parametri SMTP del tuo provider."
+    }
+}
+
+def load_initial_pec_config():
+    """Carica la configurazione SMTP/PEC da Streamlit Secrets, poi file locale, poi predefiniti."""
+    defaults = {
+        "provider": "Aruba Mail (info@bstvideo.it)",
+        "pec_invio": "info@bstvideo.it",
         "pec_ricezione": "intermittenti@pec.lavoro.gov.it",
         "email_notifica": "info@bstvideo.it",
         "email_consulente": "consulente@studiolavoro.it",
-        "smtp_server": "smtps.pec.aruba.it",
+        "smtp_server": "smtps.aruba.it",
         "smtp_port": 465,
-        "smtp_user": "bstvideo@pec.it",
+        "smtp_user": "info@bstvideo.it",
         "smtp_password": "",
         "use_ssl": True,
-        "invio_copia_obbligatorio": True
+        "invia_a_ministero": True,
+        "invio_copia_obbligatorio": True,
+        "_source": "sessione"
     }
+
+    # 1. Prova da file locale (uso su Mac)
+    if os.path.exists(LOCAL_PEC_CONFIG_FILE):
+        try:
+            with open(LOCAL_PEC_CONFIG_FILE, "r", encoding="utf-8") as f:
+                local_data = json.load(f)
+            if isinstance(local_data, dict):
+                defaults.update(local_data)
+                defaults["_source"] = "file_locale"
+        except Exception:
+            pass
+
+    # 2. Prova da Streamlit Secrets [smtp] (uso 24/7 su Streamlit Cloud)
+    try:
+        if "smtp" in st.secrets:
+            sec = dict(st.secrets["smtp"])
+            for k in [
+                "provider", "pec_invio", "pec_ricezione", "email_notifica",
+                "email_consulente", "smtp_server", "smtp_port", "smtp_user",
+                "smtp_password", "use_ssl", "invia_a_ministero"
+            ]:
+                if k in sec:
+                    defaults[k] = sec[k]
+            defaults["_source"] = "streamlit_secrets"
+    except Exception:
+        pass
+
+    return defaults
+
+def save_local_pec_config(cfg):
+    """Salva la configurazione localmente (se filesystem scrivibile, ignorato su Git)."""
+    try:
+        data_to_save = {k: v for k, v in cfg.items() if not k.startswith("_")}
+        with open(LOCAL_PEC_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data_to_save, f, indent=2, ensure_ascii=False)
+        return True
+    except Exception:
+        return False
+
+if "pec_config" not in st.session_state:
+    st.session_state.pec_config = load_initial_pec_config()
 
 # ==========================================
 # GESTIONE INVIO EMAIL E PEC REALE (SMTP)
 # ==========================================
-import smtplib
-import ssl
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from email.mime.application import MIMEApplication
+def _smtp_dispatch(smtp_server, smtp_port, smtp_user, smtp_pass, sender_email, recip_list, raw_msg, use_ssl, context):
+    if use_ssl or smtp_port == 465:
+        with smtplib.SMTP_SSL(smtp_server, smtp_port, context=context, timeout=15) as server:
+            server.ehlo()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(sender_email, recip_list, raw_msg)
+    else:
+        with smtplib.SMTP(smtp_server, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(sender_email, recip_list, raw_msg)
 
 def send_real_email(subject, body_text, recipients, attachments=None):
     """
-    Spedisce una vera mail / PEC via SMTP con contesto SSL/TLS avanzato, 
-    fallback automatico tra SSL (465) e STARTTLS (587) e diagnosi dettagliata.
+    Spedisce una vera mail / PEC via SMTP con intestazioni RFC-5322 complete,
+    fallback intelligente SOLO su errori di connessione/TLS (mai su errori di login
+    per evitare blocchi IP anti-abuso) e diagnostica chiara con errore reale del server.
     """
     if "pec_config" not in st.session_state:
-        return False, "Configurazione PEC non trovata"
-        
+        return False, "Configurazione PEC/Email non trovata."
+
     cfg = st.session_state.pec_config
     smtp_server = str(cfg.get("smtp_server", "")).strip()
     smtp_port = int(cfg.get("smtp_port", 465))
@@ -232,115 +328,184 @@ def send_real_email(subject, body_text, recipients, attachments=None):
     smtp_pass = str(cfg.get("smtp_password", "")).strip()
     use_ssl = bool(cfg.get("use_ssl", True))
     sender_email = str(cfg.get("pec_invio", smtp_user)).strip() or smtp_user
-    
+
     if not smtp_server or not smtp_user or not smtp_pass:
-        return False, "Credenziali SMTP/PEC non complete (verificare Server, Username e Password nella scheda Gestione PEC)."
-        
+        return False, "Credenziali SMTP non complete: inserisci Server, Username e Password nella scheda 'Gestione Account & PEC'."
+
     if isinstance(recipients, str):
         recip_list = [r.strip() for r in recipients.split(",") if r.strip()]
     else:
-        recip_list = list(recipients)
+        recip_list = [str(r).strip() for r in recipients if str(r).strip()]
+
+    if not recip_list:
+        return False, "Nessun destinatario valido specificato."
 
     msg = MIMEMultipart()
     msg["From"] = sender_email
     msg["To"] = ", ".join(recip_list)
     msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    domain_part = sender_email.split("@")[-1] if "@" in sender_email else "bstvideo.it"
+    msg["Message-ID"] = make_msgid(domain=domain_part)
     msg.attach(MIMEText(body_text, "plain", "utf-8"))
-    
+
     if attachments:
         for fname, content in attachments:
             part = MIMEApplication(content, Name=fname)
-            part['Content-Disposition'] = f'attachment; filename="{fname}"'
+            part["Content-Disposition"] = f'attachment; filename="{fname}"'
             msg.attach(part)
-            
-    # Contesto SSL sicuro flessibile
-    context = ssl.create_default_context()
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE  # Permette massima compatibilità con server PEC italiani
-    
-    # TENTATIVO 1: Modalità principale selezionata (SSL o STARTTLS)
+
+    raw_msg = msg.as_string()
+    strict_ctx = ssl.create_default_context()
+
+    def _format_smtp_error(exc):
+        raw_err = str(exc)
+        low = raw_err.lower()
+        if isinstance(exc, smtplib.SMTPAuthenticationError) or "535" in raw_err:
+            if "gmail" in smtp_server.lower():
+                hint = "Per Gmail serve obbligatoriamente una 'Password per le app' (16 caratteri) generata nelle impostazioni Sicurezza di Google, NON la password normale."
+            elif "pec.aruba" in smtp_server.lower():
+                hint = "Aruba PEC ha rifiutato il login: controlla la password della casella PEC oppure se Aruba sta bloccando l'accesso dall'estero (Streamlit Cloud usa server USA). Prova a passare al preset 'Aruba Mail (info@bstvideo.it)' o 'Gmail'."
+            else:
+                hint = "Username o Password rifiutati dal server SMTP. Controlla anche che 'PEC / Email di Invio' coincida con 'Username'."
+            return f"Errore Autenticazione (535): {hint} [Risposta server: {raw_err}]"
+        if "554" in raw_err or "bloccato" in low or "abuso" in low or "5.7.1" in raw_err:
+            return (
+                f"Accesso bloccato dal server ({smtp_server}): l'IP del server cloud (USA) è bloccato temporaneamente da Aruba PEC. "
+                f"Soluzione rapida: cambia preset su 'Aruba Mail (info@bstvideo.it)' oppure 'Gmail (Password per le App)'. [Risposta server: {raw_err}]"
+            )
+        if "550" in raw_err or "553" in raw_err or "sender" in low:
+            return f"Mittente o destinatario rifiutato: assicurati che 'Email/PEC di Invio' ({sender_email}) corrisponda allo Username ({smtp_user}). [Risposta server: {raw_err}]"
+        return f"Errore SMTP ({smtp_server}:{smtp_port}): {raw_err}"
+
+    # TENTATIVO 1: Connessione principale con certificato SSL verificato
     try:
-        if use_ssl or smtp_port == 465:
-            server = smtplib.SMTP_SSL(smtp_server, smtp_port, context=context, timeout=12)
-            server.login(smtp_user, smtp_pass)
-            server.sendmail(sender_email, recip_list, msg.as_string())
-            server.quit()
-            return True, f"Spedita via SMTP_SSL ({smtp_server}:{smtp_port}) a: {', '.join(recip_list)}"
-        else:
-            server = smtplib.SMTP(smtp_server, smtp_port, timeout=12)
-            server.starttls(context=context)
-            server.login(smtp_user, smtp_pass)
-            server.sendmail(sender_email, recip_list, msg.as_string())
-            server.quit()
-            return True, f"Spedita via STARTTLS ({smtp_server}:{smtp_port}) a: {', '.join(recip_list)}"
-    except Exception as err1:
-        # TENTATIVO 2: Fallback automatico sulla modalità alternativa (STARTTLS 587 o SSL 465)
+        _smtp_dispatch(smtp_server, smtp_port, smtp_user, smtp_pass, sender_email, recip_list, raw_msg, use_ssl, strict_ctx)
+        mode_lbl = "SSL" if (use_ssl or smtp_port == 465) else "STARTTLS"
+        return True, f"Spedita via {mode_lbl} ({smtp_server}:{smtp_port}) a: {', '.join(recip_list)}"
+    except (smtplib.SMTPAuthenticationError, smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as auth_err:
+        # NON ritentare su un'altra porta: il server ha risposto, ritentare causerebbe blocco IP!
+        return False, _format_smtp_error(auth_err)
+    except smtplib.SMTPResponseException as resp_err:
+        return False, _format_smtp_error(resp_err)
+    except ssl.SSLError as ssl_err:
+        # Fallback certificato solo se il problema è puramente SSL/TLS
+        relaxed_ctx = ssl.create_default_context()
+        relaxed_ctx.check_hostname = False
+        relaxed_ctx.verify_mode = ssl.CERT_NONE
         try:
-            alt_port = 587 if (use_ssl or smtp_port == 465) else 465
-            if alt_port == 587:
-                server = smtplib.SMTP(smtp_server, 587, timeout=12)
-                server.starttls(context=context)
-            else:
-                server = smtplib.SMTP_SSL(smtp_server, 465, context=context, timeout=12)
-                
-            server.login(smtp_user, smtp_pass)
-            server.sendmail(sender_email, recip_list, msg.as_string())
-            server.quit()
-            return True, f"Spedita con successo tramite modalità di riserva ({smtp_server}:{alt_port}) a: {', '.join(recip_list)}"
+            _smtp_dispatch(smtp_server, smtp_port, smtp_user, smtp_pass, sender_email, recip_list, raw_msg, use_ssl, relaxed_ctx)
+            return True, f"Spedita via SSL compatibile ({smtp_server}:{smtp_port}) a: {', '.join(recip_list)}"
         except Exception as err2:
-            # Diagnostica dettagliata ed intuitiva dell'errore
-            err_str = str(err1)
-            err_str2 = str(err2)
-            
-            if "535" in err_str or "auth" in err_str.lower() or "credentials" in err_str.lower() or "535" in err_str2:
-                diag = (
-                    "❌ ERRORE AUTENTICAZIONE (Codice 535): Username o Password non riconosciuti dal server PEC/Email. "
-                    "Verifica che la password sia corretta. Per Gmail/Outlook è richiesta la 'Password per le App'."
-                )
-            elif "SSL" in err_str or "WRONG_VERSION_NUMBER" in err_str or "certificate" in err_str.lower():
-                diag = (
-                    f"❌ ERRORE CIFRATURA SSL/TLS ({smtp_server}:{smtp_port}): Prova a disattivare/attivare la spunta SSL "
-                    f"oppure usa la porta 465 per Aruba PEC SSL, o 587 per TLS. (Dettaglio: {err_str})"
-                )
-            elif "timeout" in err_str.lower() or "getaddrinfo" in err_str.lower() or "refused" in err_str.lower():
-                diag = (
-                    f"❌ SERVER NON RAGGIUNGIBILE ({smtp_server}:{smtp_port}): Impossibile connettersi al server. "
-                    f"Verifica che l'indirizzo del server sia corretto (es. smtps.pec.aruba.it per Aruba). (Dettaglio: {err_str})"
-                )
-            else:
-                diag = f"❌ Dettaglio Errore 1: {err_str} | Dettaglio Fallback: {err_str2}"
-                
-            return False, diag
+            return False, _format_smtp_error(err2)
+    except Exception as conn_err:
+        # Fallback porta alternativa (465 <-> 587) SOLO in caso di errore di rete/porta
+        alt_port = 587 if (use_ssl or smtp_port == 465) else 465
+        alt_ssl = (alt_port == 465)
+        try:
+            _smtp_dispatch(smtp_server, alt_port, smtp_user, smtp_pass, sender_email, recip_list, raw_msg, alt_ssl, strict_ctx)
+            return True, f"Spedita via porta alternativa ({smtp_server}:{alt_port}) a: {', '.join(recip_list)}"
+        except Exception as err2:
+            return False, f"Connessione fallita su {smtp_server}:{smtp_port} ({conn_err}) e su porta {alt_port} ({err2})."
+
+def _log_notification(entry):
+    if "notification_logs" not in st.session_state:
+        st.session_state.notification_logs = []
+    st.session_state.notification_logs.append(entry)
 
 def notify_modification(action_type, details, attachments=None):
-    """Invia una vera mail/PEC se il server è configurato e registra il log."""
+    """Invia una notifica email interna a info@bstvideo.it e al consulente del lavoro."""
     timestamp = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     recipients = ["info@bstvideo.it"]
-    
+
     if "pec_config" in st.session_state:
         cfg = st.session_state.pec_config
         if cfg.get("email_consulente"):
-            for e in cfg.get("email_consulente").split(","):
-                if e.strip() and e.strip() not in recipients:
-                    recipients.append(e.strip())
+            for e in str(cfg.get("email_consulente")).split(","):
+                e_clean = e.strip()
+                if e_clean and e_clean not in recipients:
+                    recipients.append(e_clean)
 
     recip_str = ", ".join(recipients)
-    subject = f"🎬 BSTvideo Intermittenti: {action_type}"
-    body = f"Notifica Automatica BSTvideo\n\nOperazione: {action_type}\nDettagli: {details}\nData e Ora: {timestamp}\n\nQuesta email è stata generata dall'applicazione BSTvideo Intermittenti."
-    
+    subject = f"BSTvideo Intermittenti: {action_type}"
+    body = (
+        f"Notifica Automatica BSTvideo\n\n"
+        f"Operazione: {action_type}\n"
+        f"Dettagli: {details}\n"
+        f"Utente: {st.session_state.get('username', 'N/D')}\n"
+        f"Data e Ora: {timestamp}\n\n"
+        f"Email generata automaticamente dall'app BSTvideo Intermittenti."
+    )
+
     ok_mail, msg_mail = send_real_email(subject, body, recipients, attachments)
-    
-    log_msg = f"📩 [{timestamp}] {action_type} - {details} -> Destinatari: {recip_str} | Esito SMTP: {'✅ SPEDITA' if ok_mail else '⚠️ NON SPEDITA (' + msg_mail + ')'}"
-    
+    log_msg = f"[{timestamp}] {action_type} - {details} -> {recip_str} | Esito: {'SPEDITA' if ok_mail else 'NON SPEDITA: ' + msg_mail}"
+    _log_notification(log_msg)
+
     if ok_mail:
-        st.toast(f"✅ PEC/Email inviata a: {recip_str}", icon="📧")
+        st.toast(f"✅ Email inviata a: {recip_str}", icon="📧")
     else:
-        st.toast(f"💡 Pratica salvata. Nota email: {msg_mail}", icon="ℹ️")
-        
-    if "notification_logs" not in st.session_state:
-        st.session_state.notification_logs = []
-    st.session_state.notification_logs.append(log_msg)
+        st.toast(f"ℹ️ Salvato (email non inviata: controlla log PEC)", icon="ℹ️")
+
     return ok_mail, msg_mail
+
+def send_official_pec_communication(items_list, pdf_bytes, doc_bytes):
+    """
+    Invia la comunicazione ufficiale con PDF/DOCX:
+    1) Alla PEC Ministeriale (intermittenti@pec.lavoro.gov.it) con email pulita e ZERO dati interni/paga.
+    2) In copia a info@bstvideo.it e al Consulente del Lavoro.
+    """
+    timestamp = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    cfg = st.session_state.get("pec_config", {})
+    pec_ministero = str(cfg.get("pec_ricezione", "intermittenti@pec.lavoro.gov.it")).strip()
+    invia_a_ministero = bool(cfg.get("invia_a_ministero", True))
+
+    n_items = len(items_list)
+    pdf_name = f"Comunicazione_Obbligatoria_Intermittenti_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+    doc_name = f"Comunicazione_Obbligatoria_Intermittenti_{datetime.now().strftime('%Y%m%d_%H%M')}.docx"
+    official_attachments = [(pdf_name, pdf_bytes), (doc_name, doc_bytes)]
+
+    righe_riepilogo = []
+    ids_list = []
+    for it in items_list:
+        w = it["worker"]
+        c = it["call"]
+        ids_list.append(str(c.get("ID_chiamata", "")))
+        righe_riepilogo.append(
+            f"- {w.get('Nome', '')} {w.get('Cognome', '')} (CF: {w.get('CF', 'N/D')}) | "
+            f"Dal {c.get('Data inizio', '')} al {c.get('Data Fine', '')} | ID: {c.get('ID_chiamata', '')}"
+        )
+    riepilogo_txt = "\n".join(righe_riepilogo)
+
+    results = []
+    all_ok = True
+
+    # 1. Invio Ufficiale al Ministero (email pulita, NO dati paga)
+    if invia_a_ministero and pec_ministero:
+        subj_min = f"Comunicazione Obbligatoria Lavoratori Intermittenti - BSTvideo ({n_items} prestazioni)"
+        body_min = (
+            f"Spettabile Ministero del Lavoro e delle Politiche Sociali,\n\n"
+            f"si trasmette in allegato la Comunicazione Obbligatoria di chiamata per lavoro intermittente "
+            f"(ai sensi dell'art. 15, comma 3, D.Lgs. n. 81/2015).\n\n"
+            f"Elenco prestazioni comunicate:\n{riepilogo_txt}\n\n"
+            f"Cordiali saluti,\nBSTvideo S.r.l."
+        )
+        ok_min, msg_min = send_real_email(subj_min, body_min, [pec_ministero], official_attachments)
+        _log_notification(f"[{timestamp}] INVIO UFFICIALE MINISTERO ({', '.join(ids_list)}) -> {pec_ministero} | {'SPEDITA' if ok_min else 'ERRORE: ' + msg_min}")
+        results.append(f"Ministero ({pec_ministero}): {'✅ Spedita' if ok_min else '❌ ' + msg_min}")
+        if not ok_min:
+            all_ok = False
+
+    # 2. Invio Copia a info@bstvideo.it + Consulente del Lavoro
+    ok_int, msg_int = notify_modification(
+        f"Invio Comunicazione Obbligatoria ({n_items} pratiche)",
+        f"Pratiche inviate:\n{riepilogo_txt}",
+        attachments=official_attachments
+    )
+    results.append(f"Copia Azienda/Consulente: {'✅ Spedita' if ok_int else '❌ ' + msg_int}")
+    if not ok_int:
+        all_ok = False
+
+    return all_ok, " | ".join(results)
 
 # ==========================================
 # AUTENTICAZIONE E RUOLI
@@ -463,13 +628,14 @@ def update_pay_amount(id_chiamata, new_pay, sheet_name="BSTvideo_Intermittenti")
     except Exception as e:
         return False, f"Errore: {str(e)}"
 
-def update_multiple_calls_status(id_chiamate_list, new_status="Inviato", sheet_name="BSTvideo_Intermittenti"):
+def update_multiple_calls_status(id_chiamate_list, new_status="Inviato", sheet_name="BSTvideo_Intermittenti", send_notify=False):
     client = get_gspread_client()
     if client is None:
         df = st.session_state.mock_chiamate
         df.loc[df["ID_chiamata"].isin(id_chiamate_list), "stato invio"] = new_status
         st.session_state.mock_chiamate = df
-        notify_modification("Inoltro PEC Multiplo", f"Inviate pratiche: {', '.join(id_chiamate_list)}")
+        if send_notify:
+            notify_modification("Aggiornamento Stato Pratiche", f"Pratiche -> {new_status}: {', '.join(id_chiamate_list)}")
         return True, "Stati aggiornati in modalità Demo"
     try:
         spreadsheet = client.open(sheet_name)
@@ -479,7 +645,8 @@ def update_multiple_calls_status(id_chiamate_list, new_status="Inviato", sheet_n
             if str(row.get("ID_chiamata")) in [str(x) for x in id_chiamate_list]:
                 col_idx = list(row.keys()).index("stato invio") + 1
                 sheet2.update_cell(i, col_idx, new_status)
-        notify_modification("Inoltro PEC Cloud Multiplo", f"Inviate pratiche: {', '.join(id_chiamate_list)}")
+        if send_notify:
+            notify_modification("Aggiornamento Stato Pratiche Cloud", f"Pratiche -> {new_status}: {', '.join(id_chiamate_list)}")
         return True, f"Google Sheets aggiornato per {len(id_chiamate_list)} pratiche!"
     except Exception as e:
         return False, f"Errore: {str(e)}"
@@ -517,10 +684,113 @@ def add_technician_to_sheets(tech_data, sheet_name="BSTvideo_Intermittenti"):
 # ==========================================
 # GENERAZIONE DOCUMENTI MULTIPLI (PDF & WORD)
 # ==========================================
+def _create_builtin_word_template(filepath):
+    """Crea il modello Word ufficiale 1:1 direttamente da app.py (autonomo anche su Streamlit Cloud)."""
+    from docx.shared import Inches, Pt, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import nsdecls
+
+    doc = Document()
+    for section in doc.sections:
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
+        section.left_margin = Inches(0.6)
+        section.right_margin = Inches(0.6)
+
+    title_p = doc.add_paragraph()
+    title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    title_run = title_p.add_run("Comunicazione Obbligatoria\nIntermittenti")
+    title_run.font.name = "Arial"
+    title_run.font.size = Pt(18)
+    title_run.font.bold = True
+    title_run.font.underline = True
+    title_run.font.color.rgb = RGBColor(0, 0, 0)
+    doc.add_paragraph()
+
+    def add_blue_banner(text):
+        tbl = doc.add_table(rows=1, cols=1)
+        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tbl.autofit = False
+        cell = tbl.cell(0, 0)
+        cell.width = Inches(7.0)
+        shading = parse_xml(r'<w:shd {} w:fill="90C8FF"/>'.format(nsdecls("w")))
+        cell._tc.get_or_add_tcPr().append(shading)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r = p.add_run(text)
+        r.font.name = "Arial"
+        r.font.size = Pt(13)
+        r.font.bold = True
+        r.font.color.rgb = RGBColor(0, 0, 0)
+        doc.add_paragraph()
+
+    add_blue_banner("Datore di Lavoro")
+    employer_tbl = doc.add_table(rows=1, cols=4)
+    employer_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    employer_tbl.autofit = False
+    row_emp = employer_tbl.rows[0]
+    row_emp.cells[0].width = Inches(1.5)
+    row_emp.cells[0].paragraphs[0].add_run("codice fiscale *").font.name = "Arial"
+    row_emp.cells[1].width = Inches(2.0)
+    r2 = row_emp.cells[1].paragraphs[0].add_run("{{CODICE_FISCALE_DATORE}}")
+    r2.font.name = "Arial"
+    r2.font.bold = True
+    row_emp.cells[2].width = Inches(1.0)
+    row_emp.cells[2].paragraphs[0].add_run("e-mail *").font.name = "Arial"
+    row_emp.cells[3].width = Inches(2.5)
+    r4 = row_emp.cells[3].paragraphs[0].add_run("{{EMAIL_DATORE}}")
+    r4.font.name = "Arial"
+    r4.font.bold = True
+    doc.add_paragraph()
+
+    add_blue_banner("Elenco lavoratori - prestazioni lavorative")
+    list_tbl = doc.add_table(rows=11, cols=4)
+    list_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+    list_tbl.autofit = False
+    headers = [
+        ("Codice Fiscale lavoratore", Inches(2.3)),
+        ("Codice comunicazione", Inches(1.7)),
+        ("Data inizio", Inches(1.5)),
+        ("Data fine", Inches(1.5)),
+    ]
+    for idx, (title, width) in enumerate(headers):
+        cell = list_tbl.rows[0].cells[idx]
+        cell.width = width
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        r = p.add_run(title)
+        r.font.name = "Arial"
+        r.font.size = Pt(10)
+        r.font.bold = True
+
+    for row_i in range(1, 11):
+        row_data = list_tbl.rows[row_i]
+        row_data.cells[0].paragraphs[0].add_run("{{" + f"CF_{row_i}" + "}}").font.name = "Arial"
+        row_data.cells[1].paragraphs[0].add_run("{{" + f"ID_CHIAMATA_{row_i}" + "}}").font.name = "Arial"
+        row_data.cells[2].paragraphs[0].add_run("{{" + f"DATA_INIZIO_{row_i}" + "}}").font.name = "Arial"
+        row_data.cells[3].paragraphs[0].add_run("{{" + f"DATA_FINE_{row_i}" + "}}").font.name = "Arial"
+        for c_idx in range(4):
+            row_data.cells[c_idx].width = headers[c_idx][1]
+
+    doc.add_paragraph()
+    ann_p = doc.add_paragraph()
+    r_ann_b = ann_p.add_run("Annullamento  ")
+    r_ann_b.font.name = "Arial"
+    r_ann_b.font.bold = True
+    ann_p.add_run("☐  Selezionare la casella per effettuare l'ANNULLAMENTO delle prestazioni sopraindicate.").font.name = "Arial"
+    doc.add_paragraph()
+    doc.add_paragraph().add_run("I campi contrassegnati con * sono obbligatori.").font.name = "Arial"
+    doc.save(filepath)
+
 def ensure_template_exists():
     if not os.path.exists("Comunicazione Obbligatoria.docx"):
-        from template_generator import create_default_template
-        create_default_template("Comunicazione Obbligatoria.docx")
+        try:
+            from template_generator import create_default_template
+            create_default_template("Comunicazione Obbligatoria.docx")
+        except ImportError:
+            _create_builtin_word_template("Comunicazione Obbligatoria.docx")
 
 def get_employer_info():
     cf_datore = "BNCSMN75L11D612O"
@@ -836,9 +1106,9 @@ with tab_chiamate:
             pay_str = ""
             if st.session_state.user_role == "admin":
                 if paga_n > 0:
-                    pay_str = f" | <span class='pay-tag'>€ {paga_n:.2f}</span>"
+                    pay_str = f" | 💶 € {paga_n:.2f}"
                 else:
-                    pay_str = " | <span class='pay-missing'>⚠️ Paga Mancante</span>"
+                    pay_str = " | ⚠️ Paga Mancante"
 
             is_checked = id_chiamata in selected_ids
             chk = st.checkbox(
@@ -864,34 +1134,24 @@ with tab_chiamate:
             b_col1, b_col2, b_col3 = st.columns([2, 1, 1])
             
             with b_col1:
-                if st.button(f"🚀 GENERATO PDF UNICO E SEGLA INVIATO ({len(selected_ids)} PRATICHE)", type="primary", use_container_width=True):
-                    with st.spinner("Compilazione modello unico per assunzioni multiple e invio PEC..."):
+                if st.button(f"🚀 GENERA PDF UNICO E INVIA PEC ({len(selected_ids)} PRATICHE)", type="primary", use_container_width=True):
+                    with st.spinner("Compilazione modello unico e invio PEC/Email in corso..."):
                         pdf_multi_bytes = generate_multi_pdf_communication(items_to_generate)
                         doc_multi_bytes = generate_multi_word_communication(items_to_generate)
                         
-                        # Allegati per la PEC
-                        attachments = [
-                            (f"Comunicazione_Multipla_{len(selected_ids)}_Lavoratori.pdf", pdf_multi_bytes),
-                            (f"Comunicazione_Multipla_{len(selected_ids)}_Lavoratori.docx", doc_multi_bytes)
-                        ]
+                        ok, msg = update_multiple_calls_status(selected_ids, "Inviato", sheet_name_input, send_notify=False)
                         
-                        ok, msg = update_multiple_calls_status(selected_ids, "Inviato", sheet_name_input)
-                        
-                        # Invia vera mail / PEC con allegati
-                        ok_mail, msg_mail = notify_modification(
-                            "Inoltro PEC Comunicazione Multipla",
-                            f"Inviata comunicazione per {len(selected_ids)} assunzioni ({', '.join(selected_ids)})",
-                            attachments=attachments
-                        )
+                        # Invia comunicazione ufficiale al Ministero + copia a info@bstvideo.it e Consulente
+                        ok_mail, msg_mail = send_official_pec_communication(items_to_generate, pdf_multi_bytes, doc_multi_bytes)
                         
                         if ok:
-                            if ok_mail:
-                                st.success(f"🎉 Pratiche aggiornate e spedite via PEC con allegati! ({msg_mail})")
-                            else:
-                                st.warning(f"✅ Pratiche contrassegnate come INVIATE su Google Sheets! (Nota PEC: {msg_mail})")
                             st.session_state["pdf_batch"] = pdf_multi_bytes
                             st.session_state["doc_batch"] = doc_multi_bytes
-                            time.sleep(0.6)
+                            if ok_mail:
+                                st.success(f"🎉 Pratiche aggiornate e spedite con allegati! {msg_mail}")
+                            else:
+                                st.warning(f"✅ Stato aggiornato a 'Inviato', ma controlla l'invio email: {msg_mail}")
+                            time.sleep(1.2)
                             st.rerun()
                         else:
                             st.error(msg)
@@ -1101,64 +1361,121 @@ if st.session_state.user_role == "admin" and tab_settings is not None:
         # Sub-tab 2: Configurazione PEC & Email
         with t_pec:
             st.markdown("#### Configurazione Indirizzi PEC, Server SMTP e Account di Invio")
-            
+
+            cfg_src = st.session_state.pec_config.get("_source", "sessione")
+            if cfg_src == "streamlit_secrets":
+                st.success("🔒 Configurazione email caricata in modo permanente dai **Secrets di Streamlit Cloud**.")
+            elif cfg_src == "file_locale":
+                st.info("💾 Configurazione email caricata dal **file locale salvato** su questo computer.")
+            else:
+                st.warning("⚠️ Configurazione salvata solo nella sessione corrente. Dopo aver verificato che il test funziona, copiala nei **Secrets di Streamlit Cloud** usando il riquadro in fondo.")
+
+            # Selettore Preset Rapido (fuori dal form così aggiorna subito i campi)
+            preset_names = list(SMTP_PRESETS.keys())
+            cur_provider = st.session_state.pec_config.get("provider", preset_names[0])
+            if cur_provider not in preset_names:
+                cur_provider = "Personalizzato"
+
+            col_pr1, col_pr2 = st.columns([3, 1])
+            with col_pr1:
+                selected_preset = st.selectbox(
+                    "⚡ Scegli Provider Email / PEC (compila automaticamente Server e Porta):",
+                    options=preset_names,
+                    index=preset_names.index(cur_provider)
+                )
+            with col_pr2:
+                st.write("")
+                st.write("")
+                if st.button("Applica Preset", use_container_width=True):
+                    p_info = SMTP_PRESETS[selected_preset]
+                    st.session_state.pec_config["provider"] = selected_preset
+                    if p_info["smtp_server"]:
+                        st.session_state.pec_config["smtp_server"] = p_info["smtp_server"]
+                    st.session_state.pec_config["smtp_port"] = p_info["smtp_port"]
+                    st.session_state.pec_config["use_ssl"] = p_info["use_ssl"]
+                    if p_info["default_user"]:
+                        st.session_state.pec_config["smtp_user"] = p_info["default_user"]
+                        st.session_state.pec_config["pec_invio"] = p_info["default_user"]
+                    st.rerun()
+
+            st.caption(f"💡 {SMTP_PRESETS[selected_preset]['note']}")
+
             with st.form("form_pec_settings"):
-                pec_invio = st.text_input("PEC / Email di Invio (BSTvideo)*", value=st.session_state.pec_config.get("pec_invio", "bstvideo@pec.it"))
+                pec_invio = st.text_input("PEC / Email Mittente (BSTvideo)*", value=st.session_state.pec_config.get("pec_invio", "info@bstvideo.it"))
                 pec_ricezione = st.text_input("PEC di Ricezione Ministeriale (UNILAV)*", value=st.session_state.pec_config.get("pec_ricezione", "intermittenti@pec.lavoro.gov.it"))
                 email_consulente = st.text_input("Email Consulente del Lavoro / Commercialista (separati da virgola)", value=st.session_state.pec_config.get("email_consulente", "consulente@studiolavoro.it"))
                 email_notifica = st.text_input("Email Notifica Aziendale (Obbligatoria)*", value="info@bstvideo.it", disabled=True)
+                invia_a_ministero = st.checkbox(
+                    "Invia automaticamente anche alla PEC Ministeriale (intermittenti@pec.lavoro.gov.it) quando premi 'Genera PDF e Invia'",
+                    value=bool(st.session_state.pec_config.get("invia_a_ministero", True))
+                )
                 
                 st.markdown("##### 🔌 Credenziali Server SMTP / PEC per l'Invio Automatico:")
                 c_s1, c_s2 = st.columns(2)
                 with c_s1:
-                    smtp_server = st.text_input("Server SMTP / PEC (es. smtps.pec.aruba.it)*", value=st.session_state.pec_config.get("smtp_server", "smtps.pec.aruba.it"))
-                    smtp_user = st.text_input("Username / Email Account Invio*", value=st.session_state.pec_config.get("smtp_user", "bstvideo@pec.it"))
+                    smtp_server = st.text_input("Server SMTP (es. smtps.aruba.it / smtp.gmail.com)*", value=st.session_state.pec_config.get("smtp_server", "smtps.aruba.it"))
+                    smtp_user = st.text_input("Username / Email Account Invio*", value=st.session_state.pec_config.get("smtp_user", "info@bstvideo.it"))
                 with c_s2:
-                    smtp_port = st.number_input("Porta Server (es. 465 SSL o 587 TLS)*", value=int(st.session_state.pec_config.get("smtp_port", 465)), step=1)
-                    smtp_pass = st.text_input("Password Account di Invio / PEC*", value=st.session_state.pec_config.get("smtp_password", ""), type="password")
+                    smtp_port = st.number_input("Porta Server (465 SSL oppure 587 TLS)*", value=int(st.session_state.pec_config.get("smtp_port", 465)), step=1)
+                    smtp_pass = st.text_input("Password Account di Invio / App Password*", value=st.session_state.pec_config.get("smtp_password", ""), type="password")
                 
-                use_ssl = st.checkbox("Utilizza SSL/TLS Cifrato (consigliato per PEC Aruba/Register/Legalmail)", value=st.session_state.pec_config.get("use_ssl", True))
-
-                st.info("ℹ️ **Nota**: Inserendo le credenziali del tuo provider PEC (es. Aruba, Legalmail, Register), l'applicazione invierà direttamente i file PDF e Word via PEC ed email agli indirizzi impostati.")
+                use_ssl = st.checkbox("Utilizza SSL/TLS Cifrato (attivo per porta 465; disattivo per STARTTLS porta 587)", value=bool(st.session_state.pec_config.get("use_ssl", True)))
                 
                 col_save1, col_save2 = st.columns(2)
                 with col_save1:
-                    save_btn = st.form_submit_button("💾 Salva Impostazioni Account di Invio & Server SMTP", type="primary")
+                    save_btn = st.form_submit_button("💾 Salva Impostazioni", type="primary", use_container_width=True)
                 with col_save2:
-                    test_btn = st.form_submit_button("🧪 Test Connessione & Invia Email di Prova")
+                    test_btn = st.form_submit_button("🧪 Test Connessione (invia solo a info@bstvideo.it)", use_container_width=True)
                 
-                if save_btn:
-                    st.session_state.pec_config["pec_invio"] = pec_invio
-                    st.session_state.pec_config["pec_ricezione"] = pec_ricezione
-                    st.session_state.pec_config["email_consulente"] = email_consulente
-                    st.session_state.pec_config["smtp_server"] = smtp_server
-                    st.session_state.pec_config["smtp_port"] = smtp_port
-                    st.session_state.pec_config["smtp_user"] = smtp_user
-                    st.session_state.pec_config["smtp_password"] = smtp_pass
+                if save_btn or test_btn:
+                    st.session_state.pec_config["provider"] = selected_preset
+                    st.session_state.pec_config["pec_invio"] = pec_invio.strip()
+                    st.session_state.pec_config["pec_ricezione"] = pec_ricezione.strip()
+                    st.session_state.pec_config["email_consulente"] = email_consulente.strip()
+                    st.session_state.pec_config["invia_a_ministero"] = invia_a_ministero
+                    st.session_state.pec_config["smtp_server"] = smtp_server.strip()
+                    st.session_state.pec_config["smtp_port"] = int(smtp_port)
+                    st.session_state.pec_config["smtp_user"] = smtp_user.strip()
+                    st.session_state.pec_config["smtp_password"] = smtp_pass.strip()
                     st.session_state.pec_config["use_ssl"] = use_ssl
-                    st.toast("Impostazioni Server Account di Invio salvate!", icon="✅")
-                    notify_modification("Aggiornamento Server Invio", f"SMTP Server: {smtp_server}:{smtp_port} (User: {smtp_user})")
+                    save_local_pec_config(st.session_state.pec_config)
+
+                if save_btn:
+                    st.success("✅ Impostazioni salvate! Premi 'Test Connessione' per verificare l'invio.")
 
                 if test_btn:
-                    st.session_state.pec_config["pec_invio"] = pec_invio
-                    st.session_state.pec_config["pec_ricezione"] = pec_ricezione
-                    st.session_state.pec_config["email_consulente"] = email_consulente
-                    st.session_state.pec_config["smtp_server"] = smtp_server
-                    st.session_state.pec_config["smtp_port"] = smtp_port
-                    st.session_state.pec_config["smtp_user"] = smtp_user
-                    st.session_state.pec_config["smtp_password"] = smtp_pass
-                    st.session_state.pec_config["use_ssl"] = use_ssl
-                    
-                    with st.spinner("Invio email di test in corso via SMTP..."):
+                    with st.spinner(f"Test invio verso {smtp_server}:{int(smtp_port)} in corso..."):
                         ok_test, msg_test = send_real_email(
-                            "🧪 TEST CONNESSIONE PEC/EMAIL — BSTvideo",
-                            "Questa è un'email di prova inviata con successo dall'applicazione BSTvideo Intermittenti.",
+                            "TEST CONNESSIONE EMAIL/PEC — BSTvideo Intermittenti",
+                            (
+                                f"Test riuscito!\n\n"
+                                f"Server: {smtp_server}:{int(smtp_port)}\n"
+                                f"Mittente: {pec_invio}\n"
+                                f"Data: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n"
+                            ),
                             ["info@bstvideo.it"]
                         )
                         if ok_test:
                             st.success(f"🎉 TEST RIUSCITO! {msg_test}")
                         else:
                             st.error(f"❌ TEST FALLITO: {msg_test}")
+
+            with st.expander("📋 Salva definitivamente su Streamlit Cloud (24/7 — copia in Secrets)"):
+                cfg_now = st.session_state.pec_config
+                toml_snippet = f"""[smtp]
+provider = "{cfg_now.get('provider', 'Aruba Mail (info@bstvideo.it)')}"
+pec_invio = "{cfg_now.get('pec_invio', '')}"
+pec_ricezione = "{cfg_now.get('pec_ricezione', 'intermittenti@pec.lavoro.gov.it')}"
+email_notifica = "info@bstvideo.it"
+email_consulente = "{cfg_now.get('email_consulente', '')}"
+smtp_server = "{cfg_now.get('smtp_server', 'smtps.aruba.it')}"
+smtp_port = {int(cfg_now.get('smtp_port', 465))}
+smtp_user = "{cfg_now.get('smtp_user', '')}"
+smtp_password = "INSERISCI_QUI_LA_PASSWORD"
+use_ssl = {'true' if cfg_now.get('use_ssl', True) else 'false'}
+invia_a_ministero = {'true' if cfg_now.get('invia_a_ministero', True) else 'false'}"""
+                st.caption("Incolla questo blocco in Streamlit Cloud -> Manage app -> Settings -> Secrets (sostituendo la password):")
+                st.code(toml_snippet, language="toml")
                     
         # Sub-tab 3: Registro Notifiche
         with t_logs:
