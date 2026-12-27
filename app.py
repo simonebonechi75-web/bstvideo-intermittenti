@@ -27,16 +27,35 @@ except ImportError:
 # CONFIGURAZIONE PAGINA & DESIGN SYSTEM
 # ==========================================
 st.set_page_config(
-    page_title="BSTvideo - Gestione Intermittenti",
+    page_title="BSTvideo Assunzioni",
     page_icon="🎬",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
+    menu_items={
+        "Get Help": None,
+        "Report a bug": None,
+        "About": None
+    }
 )
 
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-    
+
+    /* Nasconde barra GitHub, Share, menu Streamlit e badge (mantenendo il tasto sidebar mobile) */
+    #MainMenu,
+    [data-testid="stMainMenu"],
+    [data-testid="stToolbarActions"],
+    [data-testid="stActionButtonIcon"],
+    .stAppDeployButton,
+    [data-testid="stDecoration"],
+    footer,
+    [class*="viewerBadge"],
+    [class*="StatusWidget"] {
+        display: none !important;
+        visibility: hidden !important;
+    }
+
     html, body, [class*="css"] {
         font-family: 'Plus Jakarta Sans', sans-serif;
         background-color: #F8FAFC;
