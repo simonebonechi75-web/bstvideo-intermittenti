@@ -13,6 +13,7 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
 from email.utils import formatdate, make_msgid
+from xml.sax.saxutils import escape as xml_escape
 
 # Importazione gspread
 try:
@@ -351,7 +352,16 @@ def send_real_email(subject, body_text, recipients, attachments=None):
 
     if attachments:
         for fname, content in attachments:
-            part = MIMEApplication(content, Name=fname)
+            ext = fname.lower().rsplit(".", 1)[-1] if "." in fname else ""
+            if ext == "xml":
+                subtype = "xml"
+            elif ext == "pdf":
+                subtype = "pdf"
+            elif ext == "docx":
+                subtype = "vnd.openxmlformats-officedocument.wordprocessingml.document"
+            else:
+                subtype = "octet-stream"
+            part = MIMEApplication(content, _subtype=subtype, Name=fname)
             part["Content-Disposition"] = f'attachment; filename="{fname}"'
             msg.attach(part)
 
@@ -448,21 +458,25 @@ def notify_modification(action_type, details, attachments=None):
 
     return ok_mail, msg_mail
 
-def send_official_pec_communication(items_list, pdf_bytes, doc_bytes):
+def send_official_pec_communication(items_list, pdf_bytes, doc_bytes, xml_bytes, annullamento=False):
     """
-    Invia la comunicazione ufficiale con PDF/DOCX:
-    1) Alla PEC Ministeriale (intermittenti@pec.lavoro.gov.it) con email pulita e ZERO dati interni/paga.
-    2) In copia a info@bstvideo.it e al Consulente del Lavoro.
+    Invia la comunicazione ufficiale conforme al modulo UNI-Intermittente del Ministero del Lavoro:
+    1) Alla casella Ministeriale (intermittenti@pec.lavoro.gov.it):
+       - Oggetto e corpo identici al pulsante 'Genera XML e invia via email' del PDF ufficiale
+       - UN SOLO allegato .xml (tracciato ufficiale ML-15-01, ZERO dati interni/paga)
+    2) In copia a info@bstvideo.it e al Consulente del Lavoro:
+       - Riepilogo leggibile + PDF + XML ufficiale (+ DOCX)
     """
     timestamp = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
     cfg = st.session_state.get("pec_config", {})
     pec_ministero = str(cfg.get("pec_ricezione", "intermittenti@pec.lavoro.gov.it")).strip()
     invia_a_ministero = bool(cfg.get("invia_a_ministero", True))
 
     n_items = len(items_list)
-    pdf_name = f"Comunicazione_Obbligatoria_Intermittenti_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
-    doc_name = f"Comunicazione_Obbligatoria_Intermittenti_{datetime.now().strftime('%Y%m%d_%H%M')}.docx"
-    official_attachments = [(pdf_name, pdf_bytes), (doc_name, doc_bytes)]
+    xml_name = f"UNI_Intermittenti_{ts_file}.xml"
+    pdf_name = f"Comunicazione_Obbligatoria_Intermittenti_{ts_file}.pdf"
+    doc_name = f"Comunicazione_Obbligatoria_Intermittenti_{ts_file}.docx"
 
     righe_riepilogo = []
     ids_list = []
@@ -472,34 +486,32 @@ def send_official_pec_communication(items_list, pdf_bytes, doc_bytes):
         ids_list.append(str(c.get("ID_chiamata", "")))
         righe_riepilogo.append(
             f"- {w.get('Nome', '')} {w.get('Cognome', '')} (CF: {w.get('CF', 'N/D')}) | "
-            f"Dal {c.get('Data inizio', '')} al {c.get('Data Fine', '')} | ID: {c.get('ID_chiamata', '')}"
+            f"Dal {c.get('Data inizio', '')} al {c.get('Data Fine', '')} | ID interno: {c.get('ID_chiamata', '')}"
         )
     riepilogo_txt = "\n".join(righe_riepilogo)
+    tipo_op = "ANNULLAMENTO" if annullamento else "CHIAMATA"
 
     results = []
     all_ok = True
 
-    # 1. Invio Ufficiale al Ministero (email pulita, NO dati paga)
+    # 1. Invio Ufficiale al Ministero: ESATTAMENTE 1 allegato .xml, oggetto/corpo ufficiali
     if invia_a_ministero and pec_ministero:
-        subj_min = f"Comunicazione Obbligatoria Lavoratori Intermittenti - BSTvideo ({n_items} prestazioni)"
-        body_min = (
-            f"Spettabile Ministero del Lavoro e delle Politiche Sociali,\n\n"
-            f"si trasmette in allegato la Comunicazione Obbligatoria di chiamata per lavoro intermittente "
-            f"(ai sensi dell'art. 15, comma 3, D.Lgs. n. 81/2015).\n\n"
-            f"Elenco prestazioni comunicate:\n{riepilogo_txt}\n\n"
-            f"Cordiali saluti,\nBSTvideo S.r.l."
+        ok_min, msg_min = send_real_email(
+            "Invio telematico Modulo Intermittenti",
+            "Invio telematico Modulo Intermittenti",
+            [pec_ministero],
+            attachments=[(xml_name, xml_bytes)]
         )
-        ok_min, msg_min = send_real_email(subj_min, body_min, [pec_ministero], official_attachments)
-        _log_notification(f"[{timestamp}] INVIO UFFICIALE MINISTERO ({', '.join(ids_list)}) -> {pec_ministero} | {'SPEDITA' if ok_min else 'ERRORE: ' + msg_min}")
-        results.append(f"Ministero ({pec_ministero}): {'✅ Spedita' if ok_min else '❌ ' + msg_min}")
+        _log_notification(f"[{timestamp}] INVIO UFFICIALE XML MINISTERO ({tipo_op}: {', '.join(ids_list)}) -> {pec_ministero} | {'SPEDITA' if ok_min else 'ERRORE: ' + msg_min}")
+        results.append(f"Ministero XML ({pec_ministero}): {'✅ Spedita' if ok_min else '❌ ' + msg_min}")
         if not ok_min:
             all_ok = False
 
-    # 2. Invio Copia a info@bstvideo.it + Consulente del Lavoro
+    # 2. Invio Copia a info@bstvideo.it + Consulente del Lavoro (PDF + XML + DOCX)
     ok_int, msg_int = notify_modification(
-        f"Invio Comunicazione Obbligatoria ({n_items} pratiche)",
-        f"Pratiche inviate:\n{riepilogo_txt}",
-        attachments=official_attachments
+        f"Invio Comunicazione Obbligatoria {tipo_op} ({n_items} pratiche)",
+        f"Tipo: {tipo_op}\nInviata al Ministero: {'Sì (' + pec_ministero + ')' if (invia_a_ministero and pec_ministero) else 'No (solo copia interna)'}\n\nPratiche:\n{riepilogo_txt}",
+        attachments=[(pdf_name, pdf_bytes), (xml_name, xml_bytes), (doc_name, doc_bytes)]
     )
     results.append(f"Copia Azienda/Consulente: {'✅ Spedita' if ok_int else '❌ ' + msg_int}")
     if not ok_int:
@@ -804,6 +816,56 @@ def get_employer_info():
         pass
     return cf_datore, email_datore
 
+def _normalize_date_it(val):
+    """Normalizza una data in formato GG/MM/AAAA richiesto dal modulo UNI-Intermittente."""
+    s = str(val or "").strip().split(" ")[0]
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%d/%m/%Y")
+        except ValueError:
+            continue
+    return s
+
+def generate_official_ministerial_xml(items_list, annullamento=False):
+    """
+    Genera il file XML UTF-8 identico 1:1 a quello esportato dal pulsante
+    'Genera XML e invia via email' del modulo ufficiale UNI_Intermittenti (ML-15-01).
+    """
+    cf_datore, email_datore = get_employer_info()
+    ann_val = "1" if annullamento else "0"
+
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8"?>\n',
+        "<moduloIntermittenti><Campi>",
+        f"<CFdatorelavoro>{xml_escape(str(cf_datore).strip().upper())}</CFdatorelavoro>",
+        "<BCbarcodeModello01>ML-15-01</BCbarcodeModello01>",
+        "<BCbarcodeModello01>ML-15-01</BCbarcodeModello01>",
+        f"<EMmail>{xml_escape(str(email_datore).strip())}</EMmail>",
+        f"<ANannullamento>{ann_val}</ANannullamento>",
+    ]
+
+    for i in range(1, 11):
+        if i <= len(items_list):
+            item = items_list[i - 1]
+            w_info = item["worker"]
+            c_info = item["call"]
+            cf_lav = xml_escape(str(w_info.get("CF", "")).strip().upper())
+            cod_com = xml_escape(str(c_info.get("Codice_UNILAV", "")).strip())
+            dt_ini = xml_escape(_normalize_date_it(c_info.get("Data inizio", "")))
+            dt_fin = xml_escape(_normalize_date_it(c_info.get("Data Fine", "")))
+            parts.append(f"<CFlavoratore{i}>{cf_lav}</CFlavoratore{i}>")
+            parts.append(f"<CCcodcomunicazione{i}>{cod_com}</CCcodcomunicazione{i}>" if cod_com else f"<CCcodcomunicazione{i}/>")
+            parts.append(f"<DTdatainizio{i}>{dt_ini}</DTdatainizio{i}>")
+            parts.append(f"<DTdatafine{i}>{dt_fin}</DTdatafine{i}>")
+        else:
+            parts.append(f"<CFlavoratore{i}/>")
+            parts.append(f"<CCcodcomunicazione{i}/>")
+            parts.append(f"<DTdatainizio{i}/>")
+            parts.append(f"<DTdatafine{i}/>")
+
+    parts.append("</Campi></moduloIntermittenti>")
+    return "".join(parts).encode("utf-8")
+
 def generate_multi_word_communication(items_list):
     ensure_template_exists()
     doc = Document("Comunicazione Obbligatoria.docx")
@@ -824,10 +886,10 @@ def generate_multi_word_communication(items_list):
             item = items_list[i - 1]
             w_info = item["worker"]
             c_info = item["call"]
-            replacements[cf_key] = w_info.get("CF", "")
-            replacements[id_key] = c_info.get("ID_chiamata", "")
-            replacements[di_key] = c_info.get("Data inizio", "")
-            replacements[df_key] = c_info.get("Data Fine", "")
+            replacements[cf_key] = str(w_info.get("CF", "")).strip().upper()
+            replacements[id_key] = str(c_info.get("Codice_UNILAV", "")).strip()
+            replacements[di_key] = _normalize_date_it(c_info.get("Data inizio", ""))
+            replacements[df_key] = _normalize_date_it(c_info.get("Data Fine", ""))
         else:
             replacements[cf_key] = ""
             replacements[id_key] = ""
@@ -852,7 +914,7 @@ def generate_multi_word_communication(items_list):
     buffer.seek(0)
     return buffer.getvalue()
 
-def generate_multi_pdf_communication(items_list):
+def generate_multi_pdf_communication(items_list, annullamento=False):
     pdf = FPDF()
     pdf.add_page()
     cf_datore, email_datore = get_employer_info()
@@ -896,10 +958,10 @@ def generate_multi_pdf_communication(items_list):
             item = items_list[i]
             w_info = item["worker"]
             c_info = item["call"]
-            pdf.cell(col_w[0], 7.5, f"  {w_info.get('CF', '')}", border=1)
-            pdf.cell(col_w[1], 7.5, f"  {c_info.get('ID_chiamata', '')}", border=1)
-            pdf.cell(col_w[2], 7.5, f"  {c_info.get('Data inizio', '')}", border=1, align="C")
-            pdf.cell(col_w[3], 7.5, f"  {c_info.get('Data Fine', '')}", border=1, align="C")
+            pdf.cell(col_w[0], 7.5, f"  {str(w_info.get('CF', '')).strip().upper()}", border=1)
+            pdf.cell(col_w[1], 7.5, f"  {str(c_info.get('Codice_UNILAV', '')).strip()}", border=1)
+            pdf.cell(col_w[2], 7.5, f"  {_normalize_date_it(c_info.get('Data inizio', ''))}", border=1, align="C")
+            pdf.cell(col_w[3], 7.5, f"  {_normalize_date_it(c_info.get('Data Fine', ''))}", border=1, align="C")
         else:
             for c_idx in range(4):
                 pdf.cell(col_w[c_idx], 7, "", border=1)
@@ -909,7 +971,8 @@ def generate_multi_pdf_communication(items_list):
     pdf.set_font("Helvetica", "B", 10)
     pdf.cell(32, 6, "Annullamento ", ln=False)
     pdf.set_font("Helvetica", "", 9.5)
-    pdf.cell(0, 6, "[  ]  Selezionare la casella per effettuare l'ANNULLAMENTO delle prestazioni sopraindicate.", ln=True)
+    ann_box = "[X]" if annullamento else "[  ]"
+    pdf.cell(0, 6, f"{ann_box}  Selezionare la casella per effettuare l'ANNULLAMENTO delle prestazioni sopraindicate.", ln=True)
     pdf.ln(4)
     
     pdf.set_font("Helvetica", "", 9)
@@ -1129,49 +1192,68 @@ with tab_chiamate:
                 selected_ids = selected_ids[:10]
                 
             items_to_generate = [calls_data_map[cid] for cid in selected_ids]
-            st.success(f"🎯 **{len(selected_ids)} assunzioni selezionate** per la generazione del documento unico PDF/Word.")
+            st.success(f"🎯 **{len(selected_ids)} assunzioni selezionate** — pronte per la generazione del file **XML ufficiale ministeriale** (+ PDF/Word).")
+
+            is_annullamento = st.checkbox(
+                "Annullamento — seleziona SOLO per annullare le prestazioni sopraindicate",
+                value=False,
+                key="chk_annullamento_batch"
+            )
             
-            b_col1, b_col2, b_col3 = st.columns([2, 1, 1])
+            b_col1, b_col2, b_col3, b_col4 = st.columns([2, 1, 1, 1])
             
             with b_col1:
-                if st.button(f"🚀 GENERA PDF UNICO E INVIA PEC ({len(selected_ids)} PRATICHE)", type="primary", use_container_width=True):
-                    with st.spinner("Compilazione modello unico e invio PEC/Email in corso..."):
-                        pdf_multi_bytes = generate_multi_pdf_communication(items_to_generate)
+                if st.button(f"🚀 GENERA XML/PDF E INVIA ({len(selected_ids)} PRATICHE)", type="primary", use_container_width=True):
+                    with st.spinner("Generazione XML ministeriale ufficiale, PDF e invio email in corso..."):
+                        xml_multi_bytes = generate_official_ministerial_xml(items_to_generate, annullamento=is_annullamento)
+                        pdf_multi_bytes = generate_multi_pdf_communication(items_to_generate, annullamento=is_annullamento)
                         doc_multi_bytes = generate_multi_word_communication(items_to_generate)
                         
-                        ok, msg = update_multiple_calls_status(selected_ids, "Inviato", sheet_name_input, send_notify=False)
+                        new_state = "Annullato" if is_annullamento else "Inviato"
+                        ok, msg = update_multiple_calls_status(selected_ids, new_state, sheet_name_input, send_notify=False)
                         
-                        # Invia comunicazione ufficiale al Ministero + copia a info@bstvideo.it e Consulente
-                        ok_mail, msg_mail = send_official_pec_communication(items_to_generate, pdf_multi_bytes, doc_multi_bytes)
+                        # Invia XML ufficiale al Ministero + copia PDF/XML a info@bstvideo.it e Consulente
+                        ok_mail, msg_mail = send_official_pec_communication(
+                            items_to_generate, pdf_multi_bytes, doc_multi_bytes, xml_multi_bytes, annullamento=is_annullamento
+                        )
                         
                         if ok:
+                            st.session_state["xml_batch"] = xml_multi_bytes
                             st.session_state["pdf_batch"] = pdf_multi_bytes
                             st.session_state["doc_batch"] = doc_multi_bytes
                             if ok_mail:
-                                st.success(f"🎉 Pratiche aggiornate e spedite con allegati! {msg_mail}")
+                                st.success(f"🎉 Pratiche aggiornate e spedite con XML ufficiale! {msg_mail}")
                             else:
-                                st.warning(f"✅ Stato aggiornato a 'Inviato', ma controlla l'invio email: {msg_mail}")
+                                st.warning(f"✅ Stato aggiornato a '{new_state}', ma controlla l'invio email: {msg_mail}")
                             time.sleep(1.2)
                             st.rerun()
                         else:
                             st.error(msg)
                             
             with b_col2:
-                items_to_generate = [calls_data_map[cid] for cid in selected_ids]
-                pdf_data_b = st.session_state.get("pdf_batch") or generate_multi_pdf_communication(items_to_generate)
+                xml_data_b = generate_official_ministerial_xml(items_to_generate, annullamento=is_annullamento)
                 st.download_button(
-                    label="📄 Scarica PDF Unico Multiplo",
+                    label="🧾 Scarica XML",
+                    data=xml_data_b,
+                    file_name=f"UNI_Intermittenti_{len(selected_ids)}_Lavoratori.xml",
+                    mime="application/xml",
+                    use_container_width=True
+                )
+
+            with b_col3:
+                pdf_data_b = generate_multi_pdf_communication(items_to_generate, annullamento=is_annullamento)
+                st.download_button(
+                    label="📄 Scarica PDF",
                     data=pdf_data_b,
                     file_name=f"Comunicazione_Multipla_{len(selected_ids)}_Lavoratori.pdf",
                     mime="application/pdf",
                     use_container_width=True
                 )
                 
-            with b_col3:
-                items_to_generate = [calls_data_map[cid] for cid in selected_ids]
-                doc_data_b = st.session_state.get("doc_batch") or generate_multi_word_communication(items_to_generate)
+            with b_col4:
+                doc_data_b = generate_multi_word_communication(items_to_generate)
                 st.download_button(
-                    label="📝 Scarica DOCX Unico Multiplo",
+                    label="📝 Scarica DOCX",
                     data=doc_data_b,
                     file_name=f"Comunicazione_Multipla_{len(selected_ids)}_Lavoratori.docx",
                     mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
