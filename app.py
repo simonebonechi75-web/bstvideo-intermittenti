@@ -531,23 +531,51 @@ if "username" not in st.session_state:
 if "user_role" not in st.session_state:
     st.session_state.user_role = "operator"
 
-def check_credentials(username, password):
-    # 1. Verifica da secrets
+def _has_custom_secret_users():
     try:
-        if "users" in st.secrets and username in st.secrets["users"]:
-            if str(st.secrets["users"][username]) == str(password):
-                role = "admin" if username.lower() in ["admin", "proprietario", "titolare"] else "operator"
+        return "users" in st.secrets and len(st.secrets["users"]) > 0
+    except Exception:
+        return False
+
+def check_credentials(username, password):
+    u_low = str(username).strip().lower()
+    p_str = str(password).strip()
+
+    # 1. Verifica da Streamlit Secrets [users]
+    try:
+        if "users" in st.secrets:
+            for k, v in st.secrets["users"].items():
+                if str(k).strip().lower() == u_low and str(v) == p_str:
+                    role = "admin" if u_low in ["admin", "proprietario", "titolare", "simone"] else "operator"
+                    return True, role
+    except Exception:
+        pass
+
+    # 2. Verifica da foglio Google Sheets 'Utenti' (se connesso)
+    try:
+        sheet_users = load_users_from_sheets()
+        if u_low in sheet_users:
+            correct_pass, role = sheet_users[u_low]
+            if p_str == correct_pass:
                 return True, role
     except Exception:
         pass
-    
-    # 2. Verifica da utenti gestiti in session state / admin
+
+    # 3. Fallback utenti predefiniti (solo se non sovrascritti da Secrets per lo stesso username)
     users_dict = st.session_state.custom_users
-    if username.lower() in users_dict:
-        correct_pass, role = users_dict[username.lower()]
-        if password == correct_pass:
-            return True, role
-            
+    if u_low in users_dict:
+        # Se lo username è definito nei Secrets, non accettare la vecchia password demo
+        secret_defined = False
+        try:
+            if "users" in st.secrets:
+                secret_defined = any(str(k).strip().lower() == u_low for k in st.secrets["users"].keys())
+        except Exception:
+            pass
+        if not secret_defined:
+            correct_pass, role = users_dict[u_low]
+            if p_str == correct_pass:
+                return True, role
+
     return False, None
 
 def login_form():
@@ -572,23 +600,34 @@ def login_form():
             else:
                 st.error("Credenziali non valide. Riprova.")
                 
-    st.caption("💡 Login predefiniti: **admin** / `bstadmin123` oppure **operatore** / `bstvideo123`")
+    if not _has_custom_secret_users():
+        st.caption("💡 Login predefiniti: **admin** / `bstadmin123` oppure **operatore** / `bstvideo123`")
     st.markdown('</div>', unsafe_allow_html=True)
 
-if not st.session_state.authenticated:
-    login_form()
-    st.stop()
+# ==========================================
+# GOOGLE SHEETS & GSPREAD (AUTO-SETUP)
+# ==========================================
+ANAGRAFICA_COLS = ["Nome", "Cognome", "CF"]
+CHIAMATE_COLS = ["ID_chiamata", "Tecnico", "Data inizio", "Data Fine", "stato invio", "Paga Netta"]
+UTENTI_COLS = ["Username", "Password", "Ruolo"]
 
-# ==========================================
-# GOOGLE SHEETS & GSPREAD
-# ==========================================
+def get_default_sheet_target():
+    try:
+        if "spreadsheet_url" in st.secrets and str(st.secrets["spreadsheet_url"]).strip():
+            return str(st.secrets["spreadsheet_url"]).strip()
+        if "spreadsheet_name" in st.secrets and str(st.secrets["spreadsheet_name"]).strip():
+            return str(st.secrets["spreadsheet_name"]).strip()
+    except Exception:
+        pass
+    return "BSTvideo_Intermittenti"
+
 def get_gspread_client():
     if not HAS_GSPREAD:
         return None
     scopes = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"]
     try:
         if "gcp_service_account" in st.secrets:
-            creds = Credentials.from_service_account_info(st.secrets["gcp_service_account"], scopes=scopes)
+            creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=scopes)
             return gspread.authorize(creds)
     except Exception:
         pass
@@ -600,18 +639,108 @@ def get_gspread_client():
             pass
     return None
 
+def _open_spreadsheet(client, sheet_target):
+    """Apre il foglio Google tramite URL completo, ID oppure Nome."""
+    target = str(sheet_target or "").strip()
+    if not target:
+        target = get_default_sheet_target()
+    if target.startswith("http://") or target.startswith("https://"):
+        return client.open_by_url(target)
+    if len(target) >= 30 and " " not in target and "/" not in target:
+        try:
+            return client.open_by_key(target)
+        except Exception:
+            pass
+    return client.open(target)
+
+def _get_or_create_worksheet(spreadsheet, title, headers):
+    """Restituisce il foglio o lo crea automaticamente con le intestazioni richieste."""
+    try:
+        ws = spreadsheet.worksheet(title)
+    except Exception:
+        ws = spreadsheet.add_worksheet(title=title, rows=500, cols=max(len(headers), 6))
+        ws.append_row(headers)
+        return ws
+    existing_headers = ws.row_values(1)
+    if not existing_headers:
+        ws.append_row(headers)
+    else:
+        # Aggiunge eventuali colonne mancanti (es. 'Paga Netta') in coda senza cancellare i dati
+        missing = [h for h in headers if h not in existing_headers]
+        if missing:
+            start_col = len(existing_headers) + 1
+            for offset, col_name in enumerate(missing):
+                ws.update_cell(1, start_col + offset, col_name)
+    return ws
+
+def _safe_float(val):
+    try:
+        s = str(val).replace("€", "").replace(" ", "").replace(",", ".").strip()
+        return float(s) if s else 0.0
+    except Exception:
+        return 0.0
+
+def load_users_from_sheets(sheet_target=None):
+    """Carica eventuali account operatori dal foglio 'Utenti' di Google Sheets."""
+    client = get_gspread_client()
+    if client is None:
+        return {}
+    try:
+        spreadsheet = _open_spreadsheet(client, sheet_target or get_default_sheet_target())
+        ws = _get_or_create_worksheet(spreadsheet, "Utenti", UTENTI_COLS)
+        records = ws.get_all_records()
+        users = {}
+        for r in records:
+            u = str(r.get("Username", "")).strip().lower()
+            p = str(r.get("Password", "")).strip()
+            role = str(r.get("Ruolo", "operator")).strip().lower() or "operator"
+            if u and p:
+                users[u] = (p, role)
+        return users
+    except Exception:
+        return {}
+
+def save_user_to_sheets(username, password, role, sheet_target=None):
+    """Salva o aggiorna un account utente nel foglio 'Utenti' di Google Sheets."""
+    u_low = str(username).strip().lower()
+    st.session_state.custom_users[u_low] = (str(password).strip(), str(role).strip().lower())
+    client = get_gspread_client()
+    if client is None:
+        return True, "Utente salvato in modalità Demo"
+    try:
+        spreadsheet = _open_spreadsheet(client, sheet_target or get_default_sheet_target())
+        ws = _get_or_create_worksheet(spreadsheet, "Utenti", UTENTI_COLS)
+        records = ws.get_all_records()
+        for i, r in enumerate(records, start=2):
+            if str(r.get("Username", "")).strip().lower() == u_low:
+                ws.update_cell(i, 2, str(password).strip())
+                ws.update_cell(i, 3, str(role).strip().lower())
+                return True, "Utente aggiornato su Google Sheets!"
+        ws.append_row([u_low, str(password).strip(), str(role).strip().lower()])
+        return True, "Utente salvato su Google Sheets!"
+    except Exception as e:
+        return False, f"Errore salvataggio utente su Google Sheets: {str(e)}"
+
 def load_data_from_sheets(sheet_name="BSTvideo_Intermittenti"):
     client = get_gspread_client()
     if client is None:
         return None, None, "Credenziali Google Sheets non configurate (Modalità Demo)"
     try:
-        spreadsheet = client.open(sheet_name)
-        sheet1 = spreadsheet.worksheet("Foglio1")
-        anagrafica_df = pd.DataFrame(sheet1.get_all_records())
-        sheet2 = spreadsheet.worksheet("Foglio2")
-        chiamate_df = pd.DataFrame(sheet2.get_all_records())
-        if "Paga Netta" not in chiamate_df.columns:
-            chiamate_df["Paga Netta"] = 0.0
+        spreadsheet = _open_spreadsheet(client, sheet_name)
+        sheet1 = _get_or_create_worksheet(spreadsheet, "Foglio1", ANAGRAFICA_COLS)
+        raw_ana = sheet1.get_all_records()
+        anagrafica_df = pd.DataFrame(raw_ana) if raw_ana else pd.DataFrame(columns=ANAGRAFICA_COLS)
+        for c in ANAGRAFICA_COLS:
+            if c not in anagrafica_df.columns:
+                anagrafica_df[c] = ""
+
+        sheet2 = _get_or_create_worksheet(spreadsheet, "Foglio2", CHIAMATE_COLS)
+        raw_ch = sheet2.get_all_records()
+        chiamate_df = pd.DataFrame(raw_ch) if raw_ch else pd.DataFrame(columns=CHIAMATE_COLS)
+        for c in CHIAMATE_COLS:
+            if c not in chiamate_df.columns:
+                chiamate_df[c] = 0.0 if c == "Paga Netta" else ""
+        chiamate_df["Paga Netta"] = chiamate_df["Paga Netta"].apply(_safe_float)
         return anagrafica_df, chiamate_df, None
     except Exception as e:
         return None, None, f"Errore Google Sheets: {str(e)}"
@@ -626,16 +755,16 @@ def update_pay_amount(id_chiamata, new_pay, sheet_name="BSTvideo_Intermittenti")
         notify_modification("Aggiornamento Paga Netta", f"ID {id_chiamata} -> € {new_pay:.2f}")
         return True, "Paga aggiornata!"
     try:
-        spreadsheet = client.open(sheet_name)
-        sheet2 = spreadsheet.worksheet("Foglio2")
+        spreadsheet = _open_spreadsheet(client, sheet_name)
+        sheet2 = _get_or_create_worksheet(spreadsheet, "Foglio2", CHIAMATE_COLS)
+        headers = sheet2.row_values(1)
+        col_idx = headers.index("Paga Netta") + 1
         records = sheet2.get_all_records()
         for i, row in enumerate(records, start=2):
             if str(row.get("ID_chiamata")) == str(id_chiamata):
-                if "Paga Netta" in row:
-                    col_idx = list(row.keys()).index("Paga Netta") + 1
-                    sheet2.update_cell(i, col_idx, float(new_pay))
-                    notify_modification("Aggiornamento Paga Netta Cloud", f"ID {id_chiamata} -> € {new_pay:.2f}")
-                    return True, "Paga aggiornata su Google Sheets!"
+                sheet2.update_cell(i, col_idx, float(new_pay))
+                notify_modification("Aggiornamento Paga Netta Cloud", f"ID {id_chiamata} -> € {new_pay:.2f}")
+                return True, "Paga aggiornata su Google Sheets!"
         return False, "ID non trovato"
     except Exception as e:
         return False, f"Errore: {str(e)}"
@@ -650,12 +779,13 @@ def update_multiple_calls_status(id_chiamate_list, new_status="Inviato", sheet_n
             notify_modification("Aggiornamento Stato Pratiche", f"Pratiche -> {new_status}: {', '.join(id_chiamate_list)}")
         return True, "Stati aggiornati in modalità Demo"
     try:
-        spreadsheet = client.open(sheet_name)
-        sheet2 = spreadsheet.worksheet("Foglio2")
+        spreadsheet = _open_spreadsheet(client, sheet_name)
+        sheet2 = _get_or_create_worksheet(spreadsheet, "Foglio2", CHIAMATE_COLS)
+        headers = sheet2.row_values(1)
+        col_idx = headers.index("stato invio") + 1
         records = sheet2.get_all_records()
         for i, row in enumerate(records, start=2):
             if str(row.get("ID_chiamata")) in [str(x) for x in id_chiamate_list]:
-                col_idx = list(row.keys()).index("stato invio") + 1
                 sheet2.update_cell(i, col_idx, new_status)
         if send_notify:
             notify_modification("Aggiornamento Stato Pratiche Cloud", f"Pratiche -> {new_status}: {', '.join(id_chiamate_list)}")
@@ -671,9 +801,11 @@ def add_new_call_to_sheets(call_data, sheet_name="BSTvideo_Intermittenti"):
         st.session_state.mock_chiamate = pd.concat([st.session_state.mock_chiamate, new_row], ignore_index=True)
         return True, "Chiamata registrata in modalità Demo"
     try:
-        spreadsheet = client.open(sheet_name)
-        sheet2 = spreadsheet.worksheet("Foglio2")
-        sheet2.append_row(list(call_data.values()))
+        spreadsheet = _open_spreadsheet(client, sheet_name)
+        sheet2 = _get_or_create_worksheet(spreadsheet, "Foglio2", CHIAMATE_COLS)
+        headers = sheet2.row_values(1)
+        row_vals = [call_data.get(col, "") for col in headers]
+        sheet2.append_row(row_vals)
         return True, "Chiamata salvata su Google Sheets!"
     except Exception as e:
         return False, f"Errore aggiunta chiamata: {str(e)}"
@@ -686,12 +818,18 @@ def add_technician_to_sheets(tech_data, sheet_name="BSTvideo_Intermittenti"):
         st.session_state.mock_anagrafica = pd.concat([st.session_state.mock_anagrafica, new_row], ignore_index=True)
         return True, "Tecnico aggiunto in modalità Demo"
     try:
-        spreadsheet = client.open(sheet_name)
-        sheet1 = spreadsheet.worksheet("Foglio1")
-        sheet1.append_row(list(tech_data.values()))
+        spreadsheet = _open_spreadsheet(client, sheet_name)
+        sheet1 = _get_or_create_worksheet(spreadsheet, "Foglio1", ANAGRAFICA_COLS)
+        headers = sheet1.row_values(1)
+        row_vals = [tech_data.get(col, "") for col in headers]
+        sheet1.append_row(row_vals)
         return True, "Tecnico salvato su Google Sheets!"
     except Exception as e:
         return False, f"Errore aggiunta tecnico: {str(e)}"
+
+if not st.session_state.authenticated:
+    login_form()
+    st.stop()
 
 # ==========================================
 # GENERAZIONE DOCUMENTI MULTIPLI (PDF & WORD)
@@ -1014,7 +1152,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("⚙️ Connessione Cloud")
-    sheet_name_input = st.text_input("Nome Google Sheet", value="BSTvideo_Intermittenti")
+    sheet_name_input = st.text_input("Google Sheet (URL, ID o Nome)", value=get_default_sheet_target())
     
     if st.button("🔄 Sincronizza Ora", type="secondary"):
         st.toast("Dati aggiornati!", icon="✨")
@@ -1024,20 +1162,22 @@ with st.sidebar:
     
     if err_msg or anagrafica_df is None:
         st.info("💡 **Modalità Demo Attiva**")
+        if err_msg and "non configurate" not in err_msg:
+            st.warning(f"⚠️ {err_msg}")
         anagrafica_df = st.session_state.mock_anagrafica
         chiamate_df = st.session_state.mock_chiamate
     else:
         st.success("🟢 **Connesso a Google Sheets**")
 
     st.divider()
-    st.caption("📱 BSTvideo Intermittenti App v4.0 (Admin Complete)")
+    st.caption("📱 BSTvideo Intermittenti App v5.0 (XML + Cloud)")
 
 # ==========================================
 # AVVISO ADMIN: ASSUNZIONI SENZA PAGA NETTA
 # ==========================================
-missing_pay_calls = []
-if "Paga Netta" in chiamate_df.columns:
-    missing_pay_calls = chiamate_df[chiamate_df["Paga Netta"].astype(float) <= 0.0]
+missing_pay_calls = pd.DataFrame()
+if not chiamate_df.empty and "Paga Netta" in chiamate_df.columns:
+    missing_pay_calls = chiamate_df[chiamate_df["Paga Netta"].apply(_safe_float) <= 0.0]
 
 if st.session_state.user_role == "admin" and not missing_pay_calls.empty:
     st.markdown(f"""
@@ -1418,9 +1558,19 @@ if st.session_state.user_role == "admin" and tab_settings is not None:
         with t_acc:
             st.markdown("#### Gestione Credenziali Operatori")
             
-            # Tabella Account Attuali
+            # Tabella Account Attuali (Secrets + Google Sheets + Sessione)
+            merged_users = dict(st.session_state.custom_users)
+            merged_users.update(load_users_from_sheets(sheet_name_input))
+            try:
+                if "users" in st.secrets:
+                    for k, v in st.secrets["users"].items():
+                        u_k = str(k).strip().lower()
+                        r_k = "admin" if u_k in ["admin", "proprietario", "titolare", "simone"] else "operator"
+                        merged_users[u_k] = (str(v), r_k)
+            except Exception:
+                pass
             u_list = []
-            for uname, (pword, role) in st.session_state.custom_users.items():
+            for uname, (pword, role) in merged_users.items():
                 u_list.append({"Username": uname, "Password": "●●●●●●●●", "Ruolo": role.upper()})
             st.dataframe(pd.DataFrame(u_list), use_container_width=True, hide_index=True)
             
@@ -1432,9 +1582,12 @@ if st.session_state.user_role == "admin" and tab_settings is not None:
                     
                     if st.form_submit_button("💾 Salva Nuovo Utente", type="primary"):
                         if new_u and new_p:
-                            st.session_state.custom_users[new_u] = (new_p, new_role)
+                            ok_u, msg_u = save_user_to_sheets(new_u, new_p, new_role, sheet_name_input)
                             notify_modification("Nuovo Utente Creato", f"Username: {new_u} (Ruolo: {new_role})")
-                            st.success(f"Utente '{new_u}' creato con successo!")
+                            if ok_u:
+                                st.success(f"Utente '{new_u}' salvato! ({msg_u})")
+                            else:
+                                st.warning(msg_u)
                             time.sleep(0.5)
                             st.rerun()
                         else:
